@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>mimalloc heap visualizer</title>
+<style>
+  body { font: 13px/1.4 -apple-system, system-ui, sans-serif; margin: 16px; color: #222; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  .controls {
+    display: flex; gap: 12px; align-items: center;
+    margin-bottom: 12px; padding: 8px 12px;
+    background: #f5f5f5; border-radius: 6px;
+  }
+  .controls input[type=range] { flex: 1; }
+  .controls button { padding: 4px 10px; cursor: pointer; }
+  .label { font-weight: 600; min-width: 280px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+  .legend { display: flex; gap: 16px; margin-bottom: 12px; font-size: 12px; color: #555; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { display: inline-block; width: 14px; height: 14px; border-radius: 2px; border: 1px solid #999; }
+  .area { margin: 14px 0; }
+  .area-header {
+    font-family: ui-monospace, Menlo, monospace;
+    font-size: 11px; color: #555; margin-bottom: 4px;
+  }
+  .size-class {
+    padding: 1px 5px; border-radius: 3px; background: #fff;
+    border: 1px solid #ccc; font-weight: 600; color: #333;
+  }
+  .area-row {
+    display: flex; flex-wrap: wrap; gap: 1px;
+    padding: 3px; background: #e8e8e8; border-radius: 3px;
+  }
+  .cell { width: 12px; height: 12px; border-radius: 1px; }
+  .cell.size-16  { background: #4a90e2; }
+  .cell.size-32  { background: #50b87a; }
+  .cell.size-64  { background: #e2a04a; }
+  .cell.size-128 { background: #c75d9a; }
+  .cell.size-256 { background: #9c5dd6; }
+  .cell.size-512 { background: #d65d5d; }
+  .cell.size-big { background: #1a1a2e; }
+  .cell.system {
+    background: repeating-linear-gradient(45deg, #888 0 3px, #aaa 3px 6px);
+  }
+  .cell.free-committed { background: #d8d8d8; }
+  .cell.free-uncommitted {
+    background: repeating-linear-gradient(45deg, #ececec 0 3px, #fafafa 3px 6px);
+  }
+  .cell:hover { outline: 2px solid #000; cursor: crosshair; }
+  .stats {
+    display: grid; grid-template-columns: max-content 1fr max-content;
+    gap: 4px 12px; align-items: center;
+    margin: 8px 0 16px; padding: 10px 12px;
+    background: #fafafa; border: 1px solid #e0e0e0; border-radius: 6px;
+    font-size: 12px;
+  }
+  .stats .name { font-weight: 600; }
+  .stats .name.rss   { color: #c0392b; }
+  .stats .name.vsize { color: #7f8c8d; }
+  .stats .name.ares  { color: #1f4e79; }
+  .stats .name.acom  { color: #117a65; }
+  .stats .name.res   { color: #2980b9; }
+  .stats .name.com   { color: #16a085; }
+  .stats .name.use   { color: #2c3e50; }
+  .stats .bar {
+    height: 14px; background: #ececec; border-radius: 2px;
+    position: relative; overflow: hidden;
+  }
+  .stats .bar > div { height: 100%; }
+  .stats .num { font-family: ui-monospace, Menlo, monospace; text-align: right; }
+  .stats .delta { font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: #888; padding-left: 6px; }
+  .stats .delta.pos { color: #c0392b; }
+  .stats .delta.neg { color: #16a085; }
+  #tooltip {
+    position: fixed; pointer-events: none; background: #222; color: white;
+    padding: 5px 8px; font-size: 11px; border-radius: 3px;
+    font-family: ui-monospace, Menlo, monospace;
+    z-index: 100; display: none; white-space: pre;
+  }
+  .more { padding: 4px 8px; font-size: 10px; color: #666; }
+  #empty { padding: 24px; text-align: center; color: #888; }
+  code { background: #eee; padding: 1px 4px; border-radius: 2px; }
+</style>
+</head>
+<body>
+<h1>mimalloc heap visualizer</h1>
+<div class="controls">
+  <button id="prev">← prev</button>
+  <button id="next">next →</button>
+  <input type="range" id="slider" min="0" max="0" value="0" step="1">
+  <span class="label" id="label"></span>
+</div>
+<div class="legend">
+  <span><span class="swatch" style="background:#d8d8d8"></span> free (committed)</span>
+  <span><span class="swatch" style="background:repeating-linear-gradient(45deg,#ececec 0 3px,#fafafa 3px 6px)"></span> free (reserved only)</span>
+  <span><span class="swatch" style="background:repeating-linear-gradient(45deg,#888 0 3px,#aaa 3px 6px)"></span> mimalloc internal</span>
+  <span><span class="swatch" style="background:#4a90e2"></span> 16B</span>
+  <span><span class="swatch" style="background:#50b87a"></span> 32B</span>
+  <span><span class="swatch" style="background:#e2a04a"></span> 64B</span>
+  <span><span class="swatch" style="background:#c75d9a"></span> 128B</span>
+  <span><span class="swatch" style="background:#9c5dd6"></span> 256B</span>
+  <span><span class="swatch" style="background:#d65d5d"></span> 512B</span>
+  <span><span class="swatch" style="background:#1a1a2e"></span> ≥1KB</span>
+  <span id="totals"></span>
+</div>
+<div class="stats" id="stats"></div>
+<div id="canvas"></div>
+<div id="tooltip"></div>
+
+<script src="data.js"></script>
+<script>
+(function () {
+  const snaps = (window.SNAPSHOTS) || [];
+  const canvas = document.getElementById('canvas');
+  if (!snaps.length) {
+    canvas.innerHTML = '<div id="empty">No data found.<br>Run <code>make &amp;&amp; ./sample</code> first to generate <code>data.js</code>, then reload this page.</div>';
+    return;
+  }
+
+  const slider  = document.getElementById('slider');
+  const labelEl = document.getElementById('label');
+  const totalsEl = document.getElementById('totals');
+  const tooltip = document.getElementById('tooltip');
+  slider.max = snaps.length - 1;
+
+  const sizeClass = (b) => {
+    if (b <= 16)  return 'size-16';
+    if (b <= 32)  return 'size-32';
+    if (b <= 64)  return 'size-64';
+    if (b <= 128) return 'size-128';
+    if (b <= 256) return 'size-256';
+    if (b <= 512) return 'size-512';
+    return 'size-big';
+  };
+
+  const fmt = (b) => {
+    if (b < 1024) return b + 'B';
+    if (b < 1024 * 1024) return (b / 1024).toFixed(b % 1024 ? 1 : 0) + 'KB';
+    return (b / (1024 * 1024)).toFixed(2) + 'MB';
+  };
+
+  function render(idx) {
+    const snap = snaps[idx];
+    labelEl.textContent = `[${idx + 1}/${snaps.length}] ${snap.label}`;
+
+    const areaBlocks = snap.areas.map(() => new Map());
+    let totalUsedBytes = 0, totalReserved = 0, totalCommitted = 0, totalUsedSlots = 0, totalSlots = 0;
+
+    for (const b of snap.blocks) {
+      if (b.area < 0 || b.area >= snap.areas.length) continue;
+      const a = snap.areas[b.area];
+      const slot = Number((BigInt(b.addr) - BigInt(a.start)) / BigInt(a.bsize));
+      areaBlocks[b.area].set(slot, b);
+    }
+    for (const a of snap.areas) {
+      totalUsedBytes += a.used * a.bsize;
+      totalReserved  += a.reserved;
+      totalCommitted += a.committed;
+      totalUsedSlots += a.used;
+      totalSlots     += Math.floor(a.reserved / a.bsize);
+    }
+    let userBlocks = 0, userBytes = 0;
+    for (const b of snap.blocks) {
+      if (!baselineAddrs.has(b.addr)) { userBlocks++; userBytes += b.size; }
+    }
+    const sysBlocks = snap.blocks.length - userBlocks;
+    totalsEl.textContent =
+      `· ${snap.areas.length} areas · ${userBlocks} yours + ${sysBlocks} mimalloc internal`;
+
+    renderStats(snap, idx, totalUsedBytes, totalCommitted, totalReserved, userBytes);
+
+    const order = snap.areas.map((a, i) => i).sort((x, y) => {
+      const dx = snap.areas[x].bsize - snap.areas[y].bsize;
+      if (dx) return dx;
+      return snap.areas[x].start < snap.areas[y].start ? -1 : 1;
+    });
+
+    canvas.innerHTML = '';
+    for (const ai of order) {
+      const a = snap.areas[ai];
+      const slots = Math.floor(a.reserved / a.bsize);
+
+      const div = document.createElement('div');
+      div.className = 'area';
+
+      const header = document.createElement('div');
+      header.className = 'area-header';
+      header.innerHTML =
+        `<span class="size-class">${a.bsize}B blocks</span> ` +
+        `start=${a.start} · ${a.used}/${slots} used · ` +
+        `committed ${fmt(a.committed)} / reserved ${fmt(a.reserved)}`;
+      div.appendChild(header);
+
+      const row = document.createElement('div');
+      row.className = 'area-row';
+
+      const used = areaBlocks[ai];
+      const cap  = Math.min(slots, 4096);
+      const committedSlots = Math.floor(a.committed / a.bsize);
+      for (let s = 0; s < cap; s++) {
+        const cell = document.createElement('div');
+        const b = used.get(s);
+        const inCommitted = s < committedSlots;
+        if (b) {
+          const isSystem = baselineAddrs.has(b.addr);
+          cell.className = 'cell ' + (isSystem ? 'system' : sizeClass(b.size));
+          cell.dataset.kind = isSystem ? 'mimalloc internal' : 'allocated (your program)';
+          cell.dataset.addr = b.addr;
+          cell.dataset.size = b.size;
+        } else {
+          cell.className = 'cell ' + (inCommitted ? 'free-committed' : 'free-uncommitted');
+          cell.dataset.kind = inCommitted ? 'free (committed)' : 'free (reserved, not committed)';
+          const addr = BigInt(a.start) + BigInt(s) * BigInt(a.bsize);
+          cell.dataset.addr = '0x' + addr.toString(16);
+          cell.dataset.size = a.bsize;
+        }
+        cell.dataset.slot = s;
+        cell.addEventListener('mousemove', showTip);
+        cell.addEventListener('mouseleave', hideTip);
+        row.appendChild(cell);
+      }
+      if (slots > cap) {
+        const m = document.createElement('div');
+        m.className = 'more';
+        m.textContent = `… ${slots - cap} more slots not shown`;
+        row.appendChild(m);
+      }
+      div.appendChild(row);
+      canvas.appendChild(div);
+    }
+  }
+
+  const maxRss = Math.max(...snaps.map(s => s.rss || 0));
+  const maxReserved = Math.max(...snaps.map(s =>
+    s.areas.reduce((acc, a) => acc + a.reserved, 0)));
+
+  // Anything live in snapshot 0 is mimalloc's own startup state.
+  // We track each baseline block by its address so later snapshots can
+  // distinguish system blocks from blocks our program actually allocated.
+  const baselineAddrs = new Set((snaps[0]?.blocks || []).map(b => b.addr));
+
+  function renderStats(snap, idx, used, committed, reserved, userBytes) {
+    const stats = document.getElementById('stats');
+    const prev  = idx > 0 ? snaps[idx - 1] : null;
+    // Scale bars to max(RSS, reserved) — VSize is so large on macOS that
+    // including it would crush every other bar to a sliver.
+    const scale = Math.max(maxRss, maxReserved, 1);
+
+    const prevUser = prev ? prev.blocks.reduce((acc, b) =>
+      acc + (baselineAddrs.has(b.addr) ? 0 : b.size), 0) : null;
+
+    const rows = [
+      { name: 'process VSize',     cls: 'vsize', val: snap.vsize, prev: prev?.vsize, color: '#bdc3c7',
+        note: 'kernel: virtual address space (everything: libs, stack, mmaps, …)' },
+      { name: 'process RSS',       cls: 'rss',   val: snap.rss,   prev: prev?.rss,   color: '#c0392b',
+        note: 'kernel: pages physically backed by RAM' },
+      { name: 'arena reserved',    cls: 'ares',  val: snap.arena_reserved,  prev: prev?.arena_reserved,  color: '#1f4e79',
+        note: 'mimalloc: address space mmap\'d from OS (typically 1 GiB chunks)' },
+      { name: 'arena committed',   cls: 'acom',  val: snap.arena_committed, prev: prev?.arena_committed, color: '#117a65',
+        note: 'mimalloc: portion of arenas made PROT_RW' },
+      { name: 'page reserved',     cls: 'res',   val: reserved,   prev: null,        color: '#3498db',
+        note: 'mimalloc: arena slices carved into size-class pages' },
+      { name: 'page committed',    cls: 'com',   val: committed,  prev: null,        color: '#16a085',
+        note: 'mimalloc: subset of pages currently PROT_RW for handing out blocks' },
+      { name: 'live total',        cls: 'use',   val: used,       prev: null,        color: '#2c3e50',
+        note: 'bytes mimalloc has handed out (yours + its own)' },
+      { name: 'live yours',        cls: 'use',   val: userBytes,  prev: prevUser,    color: '#4a90e2',
+        note: 'bytes your program holds (excl. mimalloc internal)' },
+    ];
+
+    stats.innerHTML = '';
+    for (const r of rows) {
+      const name = document.createElement('div');
+      name.className = 'name ' + r.cls;
+      name.textContent = r.name;
+
+      const bar = document.createElement('div');
+      bar.className = 'bar';
+      bar.title = r.note;
+      const fill = document.createElement('div');
+      const pct = Math.min(100, 100 * r.val / scale);
+      fill.style.width = pct.toFixed(2) + '%';
+      fill.style.background = r.color;
+      if (r.val > scale) {
+        fill.style.background =
+          `linear-gradient(90deg, ${r.color} 0, ${r.color} 95%, #fff 95%, ${r.color} 100%)`;
+        fill.title = 'value exceeds chart scale (off the chart)';
+      }
+      bar.appendChild(fill);
+
+      const num = document.createElement('div');
+      num.className = 'num';
+      let html = fmt(r.val);
+      if (r.prev != null && r.prev !== r.val) {
+        const d = r.val - r.prev;
+        const cls = d > 0 ? 'pos' : 'neg';
+        html += `<span class="delta ${cls}">${d > 0 ? '+' : ''}${fmt(Math.abs(d)).replace(/^/, d < 0 ? '−' : '')}</span>`;
+      }
+      num.innerHTML = html;
+
+      stats.appendChild(name);
+      stats.appendChild(bar);
+      stats.appendChild(num);
+    }
+  }
+
+  function showTip(e) {
+    const d = e.target.dataset;
+    tooltip.textContent =
+      `${d.kind}\naddr  ${d.addr}\nsize  ${d.size} B\nslot  #${d.slot}`;
+    tooltip.style.display = 'block';
+    let x = e.clientX + 12, y = e.clientY + 12;
+    const r = tooltip.getBoundingClientRect();
+    if (x + r.width  > window.innerWidth)  x = e.clientX - r.width  - 12;
+    if (y + r.height > window.innerHeight) y = e.clientY - r.height - 12;
+    tooltip.style.left = x + 'px';
+    tooltip.style.top  = y + 'px';
+  }
+  function hideTip() { tooltip.style.display = 'none'; }
+
+  slider.addEventListener('input', () => render(+slider.value));
+  document.getElementById('prev').onclick = () => {
+    slider.value = Math.max(0, +slider.value - 1); render(+slider.value);
+  };
+  document.getElementById('next').onclick = () => {
+    slider.value = Math.min(snaps.length - 1, +slider.value + 1); render(+slider.value);
+  };
+  document.addEventListener('keydown', e => {
+    if (e.key === 'ArrowLeft')  { slider.value = Math.max(0, +slider.value - 1); render(+slider.value); }
+    if (e.key === 'ArrowRight') { slider.value = Math.min(snaps.length - 1, +slider.value + 1); render(+slider.value); }
+  });
+
+  render(0);
+})();
+</script>
+</body>
+</html>
