@@ -142,7 +142,8 @@
   <button id="step">step 1 ns</button>
   <button id="reset">reset</button>
   <label style="font-size:11px;color:#555">speed</label>
-  <input type="range" id="speed" min="1" max="100" value="28">
+  <input type="range" id="speed" min="0" max="100" value="45">
+  <span class="mono" id="speedLabel" style="font-size:11px;color:#666;min-width:96px"></span>
   <span class="clock" id="clockLabel"></span>
 </div>
 
@@ -152,7 +153,7 @@
     <input id="prog" value="LA" maxlength="12" spellcheck="false">
     <span class="seg" id="k-prog"></span>
   </div>
-  <div class="knob"><label>bus width</label><span class="seg" id="k-bus"></span></div>
+  <div class="knob"><label>bus rate</label><span class="seg" id="k-bus"></span></div>
   <div class="knob"><label>load width</label><span class="seg" id="k-lw"></span></div>
   <div class="knob"><label>cores</label><span class="seg" id="k-cores"></span></div>
 </div>
@@ -221,15 +222,25 @@
       only when the queue is full. Real single-register machines would block on the dependency, but
       that turns this into a demo about dependency stalls instead of about rates.</li>
     <li><b>1 GB = 10<sup>9</sup> bytes</b>, so a 1 GB/s bus is exactly 1 byte per nanosecond and every
-      number on this page stays a whole number.</li>
+      number on this page stays a whole number. Slower buses are metered in thousandths of a
+      quarter-byte per tick so that even 1 MB/s stays exact integer arithmetic.</li>
   </ul>
   <h3>things to try</h3>
   <ul>
-    <li>Default (<code>LA</code> @ 1 GHz, 1 B/ns bus): the CPU is the bottleneck and the bus is idle
+    <li>Default (<code>LA</code> @ 1 GHz, 1 GB/s bus): the CPU is the bottleneck and the bus is idle
       <i>every other nanosecond</i>. Those pink hatched cells are the whole point.</li>
-    <li>Now go to 2 GHz. The idle cells vanish &mdash; you are exactly at the knee.</li>
-    <li>Now go to 4 GHz. Throughput does not move. You bought nothing. Same story if you leave the
-      clock alone and go to 4 cores instead.</li>
+    <li><b>Easiest way to see the ceiling:</b> leave the clock at 1 GHz and one core, and just slow
+      the bus. At <b>500 MB/s</b> demand exactly equals supply &mdash; the knee, with the pink cells
+      gone. At <b>250 MB/s</b> the core runs half the time, at <b>125 MB/s</b> a quarter. You are
+      reaching the same wall from the other side, without touching the CPU at all.</li>
+    <li><b>1 MB/s</b> is the same story taken to the extreme: 500&times; oversubscribed, one byte
+      every 1,000 ns, the core stalled 99.8% of the time. Turn the speed up &mdash; at the low end of
+      the slider you would wait 40 s to watch a single byte cross. Note that the dynamics stop being
+      visible here: everything is just permanently red and permanently blue. The mid-range rates show
+      the <i>mechanism</i>; this one shows the <i>limit</i>.</li>
+    <li>Now go the other way &mdash; back to a 1 GB/s bus and raise the clock to 2 GHz, then 4 GHz.
+      Past the knee throughput does not move. You bought nothing. Same story if you leave the clock
+      alone and go to 4 cores instead.</li>
     <li>Append <code>?selftest=1</code> to the URL to check the simulator against the arithmetic.</li>
   </ul>
   <p style="color:#888">Not modelled yet: DRAM latency and loads-in-flight (Little's Law), and 64-byte
@@ -246,16 +257,23 @@
 // smear of fractional credits.
 var TICKS_PER_NS = 4;
 var QB_PER_BYTE  = 4;   // bus is metered in quarter-bytes so 1 B/ns == 1 QB/tick
+// Sub-1 B/ns buses make a quarter-byte-per-tick credit fractional, and 0.001
+// cannot be represented exactly in binary — accumulated over the 4000 ticks a
+// byte takes at 1 MB/s the remainder never lands on zero and the load never
+// completes. So meter the bus in thousandths of a quarter-byte and keep every
+// bus quantity a whole number.
+var UNIT_SCALE   = 1000;
 var QUEUE_DEPTH  = 8;
 var ADD_CONST    = 7;
 
 function Sim(cfg) {
   this.cfg = cfg;
   this.ticksPerInstr = TICKS_PER_NS / cfg.clockGHz;   // 8 / 4 / 2 / 1
-  this.qbPerTick     = cfg.busBytesPerNs;             // 1 B/ns -> 1 QB/tick
-  this.qbPerLoad     = cfg.loadWidth * QB_PER_BYTE;
+  this.unitsPerTick  = Math.round(cfg.busBytesPerNs * UNIT_SCALE);
+  this.unitsPerLoad  = cfg.loadWidth * QB_PER_BYTE * UNIT_SCALE;
   this.prog          = cfg.program.split('');
   this.t = 0;
+  this.rr = 0;
   this.queue = [];
   this.bytesMoved = 0;
   this.busFrac = 0;
@@ -268,25 +286,29 @@ function Sim(cfg) {
 
 Sim.prototype.step = function () {
   // 1. The bus drains first, so a slot freed this tick is usable this tick.
-  var credit = this.qbPerTick;
+  var credit = this.unitsPerTick;
   while (credit > 0 && this.queue.length) {
     var r = this.queue[0];
-    var take = Math.min(credit, r.qbLeft);
-    r.qbLeft -= take;
-    credit   -= take;
-    if (r.qbLeft === 0) { this.queue.shift(); this.bytesMoved += this.cfg.loadWidth; }
+    var take = Math.min(credit, r.unitsLeft);
+    r.unitsLeft -= take;
+    credit      -= take;
+    if (r.unitsLeft === 0) { this.queue.shift(); this.bytesMoved += this.cfg.loadWidth; }
   }
-  var moved = this.qbPerTick - credit;
-  this.busFrac = moved / this.qbPerTick;
+  var moved = this.unitsPerTick - credit;
+  this.busFrac = moved / this.unitsPerTick;
 
-  // 2. Then each core advances or issues.
-  for (var i = 0; i < this.cores.length; i++) {
-    var c = this.cores[i];
+  // 2. Then each core advances or issues. Priority rotates on each *grant*,
+  // not each tick: a tick-based rotation aliases with the bus completion
+  // period and core 0 ends up winning every freed slot forever.
+  var n = this.cores.length, base = this.rr;   // snapshot: a grant moves this.rr
+  for (var i = 0; i < n; i++) {
+    var ci = (i + base) % n, c = this.cores[ci];
     if (c.ticksLeft > 0) { c.ticksLeft--; c.busyTicks++; c.slot = c.instr; continue; }
     var op = this.prog[c.pc % this.prog.length];
     if (op === 'L') {
       if (this.queue.length < QUEUE_DEPTH) {
-        this.queue.push({ core: c.id, qbLeft: this.qbPerLoad });
+        this.queue.push({ core: c.id, unitsLeft: this.unitsPerLoad });
+        this.rr = (ci + 1) % n;
         c.instr = 'L'; c.slot = 'L'; c.pc++;
         c.ticksLeft = this.ticksPerInstr - 1; c.busyTicks++;
       } else {
@@ -300,6 +322,18 @@ Sim.prototype.step = function () {
   }
   this.t++;
 };
+
+function fmtRate(bytesPerNs) {
+  var mb = bytesPerNs * 1000;
+  if (mb >= 1000) return (mb / 1000).toLocaleString() + ' GB/s';
+  if (mb >= 1)    return Math.round(mb).toLocaleString() + ' MB/s';
+  return (Math.round(mb * 1000) / 1000) + ' MB/s';
+}
+
+function fmtTick(bytesPerNs) {
+  var mb = bytesPerNs * 1000;
+  return mb >= 1000 ? (mb / 1000) + 'G' : (Math.round(mb * 1000) / 1000) + 'M';
+}
 
 // Bandwidth the CPU *asks* for, in bytes per ns, straight from the config.
 function demandBytesPerNs(cfg) {
@@ -332,9 +366,18 @@ function measure(cfg, ticks) {
 var cfg = { clockGHz: 1, program: 'LA', busBytesPerNs: 1, loadWidth: 1, cores: 1 };
 var sim, playing = false, history = [], HIST = 400;
 
+// The metrics window must span at least a few load completions, or a slow bus
+// (1 MB/s = 4000 ticks per byte) leaves windows with zero instructions in them
+// and the CPU% reading flickers between 0 and 2.
+function histLen() {
+  var ticksPerLoad = sim.unitsPerLoad / sim.unitsPerTick;
+  return Math.max(400, Math.min(20000, Math.round(ticksPerLoad * 3)));
+}
+
 function rebuild() {
   sim = new Sim(cfg);
   history = [];
+  HIST = histLen();
   buildCoreList();
   buildLanes();
   render();
@@ -364,7 +407,7 @@ function syncSegs() {
 }
 
 segment('k-clock', [0.5, 1, 2, 4], function (v) { return v + ' GHz'; }, 'clockGHz');
-segment('k-bus',   [1, 2, 4, 8],   function (v) { return v + ' B/ns'; }, 'busBytesPerNs');
+segment('k-bus',   [0.001, 0.125, 0.25, 0.5, 1, 2, 4, 8], fmtRate, 'busBytesPerNs');
 segment('k-lw',    [1, 2, 4, 8],   function (v) { return v + ' B'; },    'loadWidth');
 segment('k-cores', [1, 2, 4],      function (v) { return String(v); },   'cores');
 
@@ -402,7 +445,8 @@ function buildCoreList() {
 function buildLanes() {
   var host = document.getElementById('lanes');
   host.innerHTML = '';
-  for (var i = 0; i < cfg.busBytesPerNs; i++) {
+  var nLanes = Math.max(1, Math.round(cfg.busBytesPerNs));   // <1 B/ns is still one wire
+  for (var i = 0; i < nLanes; i++) {
     var d = document.createElement('div');
     d.className = 'lane';
     host.appendChild(d);
@@ -445,6 +489,9 @@ function render() {
 
   document.getElementById('clockLabel').textContent =
     't = ' + (sim.t / TICKS_PER_NS).toFixed(2) + ' ns';
+  var tps = Math.pow(10, +document.getElementById('speed').value / 25);
+  document.getElementById('speedLabel').textContent =
+    (tps / TICKS_PER_NS).toFixed(tps < 40 ? 1 : 0) + ' ns/s';
 
   // cores
   var coreEls = document.querySelectorAll('#coreList .core');
@@ -477,23 +524,25 @@ function render() {
   var lit = Math.round(sim.busFrac * lanes.length);
   for (var l = 0; l < lanes.length; l++) lanes[l].classList.toggle('lit', l < lit);
   document.getElementById('busnum').textContent =
-    cfg.busBytesPerNs + ' B/ns ceiling  ·  ' + (ceiling * 1000).toLocaleString() + ' MB/s';
-  document.getElementById('ramRate').textContent = (ceiling * 1000).toLocaleString() + ' MB/s';
+    'ceiling ' + fmtRate(ceiling) + '  ·  ' + cfg.busBytesPerNs + ' B/ns';
+  document.getElementById('ramRate').textContent = fmtRate(ceiling);
 
   // stats
   var stats = document.getElementById('stats');
   stats.innerHTML = '';
   var cpuBound = demand < ceiling - 1e-9;
   var memBound = demand > ceiling + 1e-9;
-  statRow('CPU busy', '#4a90e2', w.cpu, (w.cpu * 100).toFixed(0) + '%', cpuBound);
+  var cpuPct = w.cpu * 100;
+  statRow('CPU busy', '#4a90e2', w.cpu,
+          (cpuPct > 0 && cpuPct < 1 ? cpuPct.toFixed(1) : cpuPct.toFixed(0)) + '%', cpuBound);
   statRow('bus busy', '#1f4e79', w.bus, (w.bus * 100).toFixed(0) + '%', memBound);
   statRow('achieved', '#2c3e50', ceiling ? w.mb / (ceiling * 1000) : 0,
-          Math.round(w.mb).toLocaleString() + ' MB/s', false);
+          fmtRate(w.mb / 1000), false);
 
   // verdict
   var v = document.getElementById('verdict');
-  var dTxt = '<b>' + (demand * 1000).toLocaleString() + ' MB/s</b>';
-  var cTxt = '<b>' + (ceiling * 1000).toLocaleString() + ' MB/s</b>';
+  var dTxt = '<b>' + fmtRate(demand) + '</b>';
+  var cTxt = '<b>' + fmtRate(ceiling) + '</b>';
   if (memBound) {
     v.className = 'verdict mem';
     v.innerHTML = 'The CPU asks for ' + dTxt + ' but the bus tops out at ' + cTxt +
@@ -546,9 +595,11 @@ function drawTimeline() {
   var dim = fitCanvas(tl, tlx);
   tlx.clearRect(0, 0, dim.w, dim.h);
 
+  // Draw only what fits, but never trim `history` itself — the utilization
+  // numbers read from it and must not depend on how wide the window is.
   var cells = Math.max(1, Math.floor((dim.w - LEFT - 6) / CW));
-  while (history.length > cells) history.shift();
-  var start = dim.w - 6 - history.length * CW;
+  var vis = history.slice(Math.max(0, history.length - cells));
+  var start = dim.w - 6 - vis.length * CW;
 
   tlx.font = '10px ui-monospace, Menlo, monospace';
   tlx.textBaseline = 'middle';
@@ -557,8 +608,8 @@ function drawTimeline() {
 
   // nanosecond ruler: a tick every 4 cells, a number every 4 ns
   tlx.textAlign = 'center';
-  for (var g = 0; g < history.length; g++) {
-    var at = history[g].t;
+  for (var g = 0; g < vis.length; g++) {
+    var at = vis[g].t;
     if (at % TICKS_PER_NS !== 0) continue;
     var gx = start + g * CW - 0.5;
     tlx.strokeStyle = '#e6e6e6'; tlx.lineWidth = 1;
@@ -579,8 +630,8 @@ function drawTimeline() {
     tlx.fillStyle = '#888'; tlx.textAlign = 'right';
     tlx.fillText('c' + r, LEFT - 6, y + RH / 2);
     tlx.fillStyle = '#f4f4f4'; tlx.fillRect(LEFT, y, dim.w - LEFT - 6, RH);
-    for (var i = 0; i < history.length; i++) {
-      var slot = history[i].slots[r];
+    for (var i = 0; i < vis.length; i++) {
+      var slot = vis[i].slots[r];
       if (!slot) continue;
       tlx.fillStyle = colors[slot] || '#ddd';
       tlx.fillRect(start + i * CW, y, CW - 1, RH);
@@ -592,8 +643,8 @@ function drawTimeline() {
   tlx.fillStyle = '#888'; tlx.textAlign = 'right';
   tlx.fillText('bus', LEFT - 6, by + RH / 2);
   tlx.fillStyle = '#f4f4f4'; tlx.fillRect(LEFT, by, dim.w - LEFT - 6, RH);
-  for (var j = 0; j < history.length; j++) {
-    var f = history[j].busFrac;
+  for (var j = 0; j < vis.length; j++) {
+    var f = vis[j].busFrac;
     var x = start + j * CW;
     if (f <= 0.001) {
       hatch(tlx, x, by, CW - 1, RH);
@@ -607,18 +658,18 @@ function drawTimeline() {
 
   // re-assert the ns gridlines on top so the beat stays visible over the cells
   tlx.strokeStyle = 'rgba(255,255,255,0.55)'; tlx.lineWidth = 1;
-  for (var q = 0; q < history.length; q++) {
-    if (history[q].t % TICKS_PER_NS !== 0) continue;
+  for (var q = 0; q < vis.length; q++) {
+    if (vis[q].t % TICKS_PER_NS !== 0) continue;
     var qx = start + q * CW - 0.5;
     tlx.beginPath(); tlx.moveTo(qx, bodyTop); tlx.lineTo(qx, bodyBot); tlx.stroke();
   }
 
   // idle-bandwidth tally
   var idle = 0;
-  for (var k = 0; k < history.length; k++) idle += 1 - history[k].busFrac;
+  for (var k = 0; k < vis.length; k++) idle += 1 - vis[k].busFrac;
   tlx.fillStyle = '#c0392b'; tlx.textAlign = 'left';
-  tlx.fillText(history.length
-      ? 'bandwidth wasted in this window: ' + (100 * idle / history.length).toFixed(0) + '%'
+  tlx.fillText(vis.length
+      ? 'bandwidth wasted on screen: ' + (100 * idle / vis.length).toFixed(0) + '%'
       : '', LEFT, by + RH + 11);
 }
 
@@ -626,59 +677,89 @@ function drawTimeline() {
 function drawRoofline(demand, ceiling) {
   var dim = fitCanvas(rl, rlx);
   rlx.clearRect(0, 0, dim.w, dim.h);
-  var L = 42, R = 12, T = 14, B = 30;
+  var L = 52, R = 16, T = 16, B = 38;
   var pw = dim.w - L - R, ph = dim.h - T - B;
-  var xmax = Math.max(ceiling * 1.6, demand * 1.25, 2);
-  var ymax = Math.max(ceiling * 1.35, 1);
-  var X = function (v) { return L + (v / xmax) * pw; };
-  var Y = function (v) { return T + ph - (v / ymax) * ph; };
+
+  // Log-log. This is the conventional roofline framing anyway, and it is the
+  // only way a 1 MB/s bus and a multi-GB/s demand share one chart: on linear
+  // axes a 1 MB/s ceiling sits indistinguishably on top of the x-axis.
+  // Both axes use the same transform, so the sloped section is a true 45 deg.
+  var span = Math.log10(Math.max(demand, ceiling)) - Math.log10(Math.min(demand, ceiling));
+  var pad  = Math.max(0.35, span * 0.18);
+  var l0 = Math.log10(Math.min(demand, ceiling)) - pad;
+  var l1 = Math.log10(Math.max(demand, ceiling)) + pad;
+  var lo = Math.pow(10, l0), hi = Math.pow(10, l1);
+  var P = function (v) { return (Math.log10(Math.max(v, lo * 0.7)) - l0) / (l1 - l0); };
+  var X = function (v) { return L + P(v) * pw; };
+  var Y = function (v) { return T + ph - P(v) * ph; };
 
   rlx.font = '10px ui-monospace, Menlo, monospace';
   rlx.textBaseline = 'middle';
+
+  // 1-2-5 gridlines, so a narrow range still gets more than one label.
+  // Labels are compact (2M, 500M, 1G) because spelled-out rates collide with
+  // the rotated axis title on the left.
+  var ticks = [];
+  for (var d = Math.floor(l0) - 1; d <= Math.ceil(l1) + 1; d++) {
+    [1, 2, 5].forEach(function (mult) {
+      var v = mult * Math.pow(10, d), lv = Math.log10(v);
+      if (lv >= l0 && lv <= l1) ticks.push(v);
+    });
+  }
+  var decadesOnly = ticks.length > 7;
+  rlx.lineWidth = 1;
+  ticks.forEach(function (v) {
+    var isDecade = Math.abs(Math.log10(v) - Math.round(Math.log10(v))) < 1e-9;
+    rlx.strokeStyle = isDecade ? '#ececec' : '#f7f7f7';
+    rlx.beginPath(); rlx.moveTo(X(v), T); rlx.lineTo(X(v), T + ph); rlx.stroke();
+    rlx.beginPath(); rlx.moveTo(L, Y(v)); rlx.lineTo(L + pw, Y(v)); rlx.stroke();
+    if (decadesOnly && !isDecade) return;
+    rlx.fillStyle = '#aaa';
+    rlx.textAlign = 'center'; rlx.fillText(fmtTick(v), X(v), T + ph + 11);
+    rlx.textAlign = 'right';  rlx.fillText(fmtTick(v), L - 4, Y(v));
+  });
 
   // axes
   rlx.strokeStyle = '#ddd'; rlx.lineWidth = 1;
   rlx.beginPath(); rlx.moveTo(L, T); rlx.lineTo(L, T + ph); rlx.lineTo(L + pw, T + ph); rlx.stroke();
 
+  // shade the "you gain nothing here" region first, so the curve sits on top
+  if (ceiling < hi) {
+    rlx.fillStyle = 'rgba(192,57,43,0.07)';
+    rlx.fillRect(X(ceiling), T, L + pw - X(ceiling), ph);
+    rlx.fillStyle = '#c0392b'; rlx.textAlign = 'center';
+    if (L + pw - X(ceiling) > 78) rlx.fillText('nothing to gain', (X(ceiling) + L + pw) / 2, T + 10);
+  }
+
   // ceiling line
-  rlx.setLineDash([4, 3]); rlx.strokeStyle = '#c0392b';
+  rlx.setLineDash([4, 3]); rlx.strokeStyle = '#c0392b'; rlx.lineWidth = 1;
   rlx.beginPath(); rlx.moveTo(L, Y(ceiling)); rlx.lineTo(L + pw, Y(ceiling)); rlx.stroke();
   rlx.setLineDash([]);
   rlx.fillStyle = '#c0392b'; rlx.textAlign = 'left';
-  rlx.fillText('bus ceiling ' + (ceiling * 1000).toLocaleString() + ' MB/s', L + 4, Y(ceiling) - 8);
+  rlx.fillText('ceiling ' + fmtRate(ceiling), L + 4, Y(ceiling) - 9);
 
   // roofline y = min(x, ceiling)
   rlx.strokeStyle = '#1f4e79'; rlx.lineWidth = 2;
   rlx.beginPath();
-  rlx.moveTo(X(0), Y(0));
-  rlx.lineTo(X(Math.min(ceiling, xmax)), Y(Math.min(ceiling, xmax)));
-  rlx.lineTo(X(xmax), Y(ceiling));
+  rlx.moveTo(X(lo), Y(lo));
+  rlx.lineTo(X(Math.min(ceiling, hi)), Y(Math.min(ceiling, hi)));
+  rlx.lineTo(X(hi), Y(ceiling));
   rlx.stroke();
-
-  // shade the "you gain nothing here" region
-  if (ceiling < xmax) {
-    rlx.fillStyle = 'rgba(192,57,43,0.07)';
-    rlx.fillRect(X(ceiling), T, X(xmax) - X(ceiling), ph);
-    rlx.fillStyle = '#c0392b'; rlx.textAlign = 'center';
-    rlx.fillText('nothing to gain', (X(ceiling) + X(xmax)) / 2, T + 10);
-  }
 
   // current config
   var achieved = Math.min(demand, ceiling);
-  rlx.fillStyle = '#e2a04a'; rlx.strokeStyle = '#8a5a10'; rlx.lineWidth = 1.5;
-  rlx.beginPath(); rlx.arc(X(demand), Y(achieved), 6, 0, Math.PI * 2); rlx.fill(); rlx.stroke();
-
   rlx.strokeStyle = '#bbb'; rlx.setLineDash([2, 3]); rlx.lineWidth = 1;
   rlx.beginPath(); rlx.moveTo(X(demand), Y(achieved)); rlx.lineTo(X(demand), T + ph); rlx.stroke();
   rlx.setLineDash([]);
+  rlx.fillStyle = '#e2a04a'; rlx.strokeStyle = '#8a5a10'; rlx.lineWidth = 1.5;
+  rlx.beginPath(); rlx.arc(X(demand), Y(achieved), 6, 0, Math.PI * 2); rlx.fill(); rlx.stroke();
 
-  // axis labels
+  // axis titles
   rlx.fillStyle = '#777'; rlx.textAlign = 'center';
-  rlx.fillText('demand (B/ns)', L + pw / 2, T + ph + 20);
-  rlx.fillText(demand.toFixed(2), X(demand), T + ph + 9);
+  rlx.fillText('demand  (log, B/s)', L + pw / 2, T + ph + 27);
   rlx.save();
-  rlx.translate(11, T + ph / 2); rlx.rotate(-Math.PI / 2);
-  rlx.textAlign = 'center'; rlx.fillText('achieved (B/ns)', 0, 0);
+  rlx.translate(10, T + ph / 2); rlx.rotate(-Math.PI / 2);
+  rlx.textAlign = 'center'; rlx.fillText('achieved  (log, B/s)', 0, 0);
   rlx.restore();
 }
 
@@ -697,10 +778,12 @@ var acc = 0, last = 0;
 function frame(ts) {
   if (playing) {
     var dt = last ? Math.min(100, ts - last) : 16;
-    var speed = +document.getElementById('speed').value;   // ticks per second
+    // Exponential: a 1 MB/s bus needs 4000 ticks per byte, so a linear
+    // slider capped near 100 ticks/s would take 40 s to move one byte.
+    var speed = Math.pow(10, +document.getElementById('speed').value / 25);
     acc += dt / 1000 * speed;
     var n = Math.floor(acc);
-    if (n > 0) { acc -= n; advance(Math.min(n, 2000)); }
+    if (n > 0) { acc -= n; advance(Math.min(n, 40000)); }
     render();
   }
   last = ts;
@@ -728,7 +811,11 @@ function selftest() {
     { name: '2GHz LA 1B/ns x1', cfg: { clockGHz: 2, program: 'LA',   busBytesPerNs: 1, loadWidth: 1, cores: 1 }, cpu: 100, bus: 100, mb: 1000 },
     { name: '4GHz LA 1B/ns x1', cfg: { clockGHz: 4, program: 'LA',   busBytesPerNs: 1, loadWidth: 1, cores: 1 }, cpu: 50,  bus: 100, mb: 1000 },
     { name: '1GHz LA 1B/ns x4', cfg: { clockGHz: 1, program: 'LA',   busBytesPerNs: 1, loadWidth: 1, cores: 4 }, cpu: 50,  bus: 100, mb: 1000 },
-    { name: '4GHz LA 8B/ns x1', cfg: { clockGHz: 4, program: 'LA',   busBytesPerNs: 8, loadWidth: 1, cores: 1 }, cpu: 100, bus: 25,  mb: 2000 }
+    { name: '4GHz LA 8B/ns x1', cfg: { clockGHz: 4, program: 'LA',   busBytesPerNs: 8, loadWidth: 1, cores: 1 }, cpu: 100, bus: 25,  mb: 2000 },
+    { name: '1GHz LA 500MB/s x1', cfg: { clockGHz: 1, program: 'LA', busBytesPerNs: 0.5,   loadWidth: 1, cores: 1 }, cpu: 100, bus: 100, mb: 500 },
+    { name: '1GHz LA 250MB/s x1', cfg: { clockGHz: 1, program: 'LA', busBytesPerNs: 0.25,  loadWidth: 1, cores: 1 }, cpu: 50,  bus: 100, mb: 250 },
+    { name: '1GHz LA 125MB/s x1', cfg: { clockGHz: 1, program: 'LA', busBytesPerNs: 0.125, loadWidth: 1, cores: 1 }, cpu: 25,  bus: 100, mb: 125 },
+    { name: '1GHz LA   1MB/s x1', cfg: { clockGHz: 1, program: 'LA', busBytesPerNs: 0.001, loadWidth: 1, cores: 1 }, cpu: 0.2, bus: 100, mb: 1 }
   ];
   var rows = ['<tr><th>config</th><th>CPU%</th><th>want</th><th>bus%</th><th>want</th><th>MB/s</th><th>want</th></tr>'];
   var allPass = true;
