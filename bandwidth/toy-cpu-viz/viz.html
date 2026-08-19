@@ -1,0 +1,767 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>toy CPU vs memory bandwidth</title>
+<style>
+  body { font: 13px/1.4 -apple-system, system-ui, sans-serif; margin: 16px; color: #222; max-width: 1180px; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .sub { color: #666; margin: 0 0 12px; font-size: 12px; }
+  .mono { font-family: ui-monospace, Menlo, monospace; }
+
+  .controls {
+    display: flex; gap: 12px; align-items: center;
+    margin-bottom: 8px; padding: 8px 12px;
+    background: #f5f5f5; border-radius: 6px;
+  }
+  .controls button { padding: 4px 10px; cursor: pointer; }
+  .controls input[type=range] { width: 160px; }
+  .clock { font-family: ui-monospace, Menlo, monospace; font-weight: 600; min-width: 190px; }
+
+  .knobs {
+    display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: center;
+    margin-bottom: 12px; padding: 8px 12px;
+    background: #fafafa; border: 1px solid #e0e0e0; border-radius: 6px;
+  }
+  .knob { display: flex; align-items: center; gap: 6px; }
+  .knob > label { font-size: 11px; color: #555; font-weight: 600; }
+  .seg { display: inline-flex; border: 1px solid #ccc; border-radius: 4px; overflow: hidden; }
+  .seg button {
+    padding: 2px 8px; border: 0; border-right: 1px solid #ddd; background: #fff;
+    cursor: pointer; font-family: ui-monospace, Menlo, monospace; font-size: 11px;
+  }
+  .seg button:last-child { border-right: 0; }
+  .seg button.on { background: #1f4e79; color: #fff; }
+  #prog {
+    font-family: ui-monospace, Menlo, monospace; font-size: 12px;
+    width: 90px; padding: 3px 6px; border: 1px solid #ccc; border-radius: 4px;
+    text-transform: uppercase;
+  }
+
+  .panel { margin: 0 0 14px; }
+  .panel > h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .06em;
+    color: #777; margin: 0 0 6px; font-weight: 600;
+  }
+
+  /* --- machine diagram --- */
+  .machine { display: flex; align-items: stretch; gap: 10px; }
+  .box { border: 1px solid #ccc; border-radius: 6px; background: #fff; padding: 8px 10px; }
+  .box .cap { font-size: 10px; text-transform: uppercase; letter-spacing: .05em; color: #888; margin-bottom: 6px; }
+  .cores { display: flex; flex-direction: column; gap: 5px; min-width: 190px; }
+  .core {
+    display: flex; align-items: center; gap: 8px;
+    border: 1px solid #ddd; border-radius: 4px; padding: 4px 6px; background: #fcfcfc;
+    font-family: ui-monospace, Menlo, monospace; font-size: 11px;
+  }
+  .core.stalled { border-color: #d65d5d; background: #fdf1f1; }
+  .op { display: inline-block; width: 46px; text-align: center; padding: 1px 0; border-radius: 3px; color: #fff; font-weight: 600; }
+  .op.L { background: #4a90e2; }
+  .op.A { background: #50b87a; }
+  .op.S { background: #d65d5d; }
+  .core .reg { color: #555; }
+
+  .queue { min-width: 130px; }
+  .qslots { display: flex; flex-wrap: wrap; gap: 3px; }
+  .qslot { width: 14px; height: 20px; border-radius: 2px; background: #ececec; border: 1px solid #ddd; }
+  .qslot.full { background: #4a90e2; border-color: #3a7bc2; }
+  .qslot.head { background: #1f4e79; border-color: #163a5a; }
+  .qnote { font-size: 10px; color: #888; margin-top: 5px; }
+
+  .bus { flex: 1; display: flex; flex-direction: column; justify-content: center; min-width: 200px; }
+  .lanes { display: flex; flex-direction: column; gap: 3px; margin-bottom: 6px; }
+  .lane { height: 9px; border-radius: 2px; background: repeating-linear-gradient(45deg,#ececec 0 3px,#fafafa 3px 6px); border: 1px solid #e0e0e0; }
+  .lane.lit { background: #1f4e79; border-color: #163a5a; }
+  .busnum { font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: #555; text-align: center; }
+
+  .ram { min-width: 120px; display: flex; flex-direction: column; justify-content: center; text-align: center; }
+  .ram .big { font-family: ui-monospace, Menlo, monospace; font-size: 15px; font-weight: 600; color: #1f4e79; }
+
+  /* --- stats (same grid idiom as allocator/mimalloc-viz) --- */
+  .stats {
+    display: grid; grid-template-columns: max-content 1fr max-content max-content;
+    gap: 4px 12px; align-items: center;
+    padding: 10px 12px; background: #fafafa; border: 1px solid #e0e0e0; border-radius: 6px;
+    font-size: 12px;
+  }
+  .stats .name { font-weight: 600; }
+  .stats .bar { height: 14px; background: #ececec; border-radius: 2px; position: relative; overflow: hidden; }
+  .stats .bar > div { height: 100%; transition: width .08s linear; }
+  .stats .num { font-family: ui-monospace, Menlo, monospace; text-align: right; min-width: 54px; }
+  .tag {
+    font-size: 10px; font-weight: 700; letter-spacing: .04em;
+    padding: 1px 6px; border-radius: 3px; min-width: 78px; text-align: center;
+  }
+  .tag.bottleneck { background: #c0392b; color: #fff; }
+  .tag.slack { background: #eee; color: #999; }
+
+  .verdict {
+    margin: 10px 0 0; padding: 9px 12px; border-radius: 6px;
+    border: 1px solid #e0e0e0; background: #fff; font-size: 13px;
+  }
+  .verdict.cpu { border-left: 4px solid #4a90e2; }
+  .verdict.mem { border-left: 4px solid #c0392b; }
+  .verdict.knee { border-left: 4px solid #16a085; }
+  .verdict b { font-family: ui-monospace, Menlo, monospace; }
+
+  .row2 { display: flex; gap: 14px; align-items: flex-start; }
+  .row2 > .panel { margin-bottom: 0; }
+  .grow { flex: 1; min-width: 0; }
+
+  canvas { display: block; width: 100%; border: 1px solid #e0e0e0; border-radius: 6px; background: #fff; }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 6px 0 0; font-size: 11px; color: #555; }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; border: 1px solid #bbb; }
+
+  footer { margin-top: 20px; padding-top: 12px; border-top: 1px solid #eee; color: #666; font-size: 12px; }
+  footer h3 { font-size: 12px; margin: 0 0 6px; color: #444; }
+  footer ul { margin: 0 0 10px; padding-left: 18px; }
+  footer li { margin-bottom: 3px; }
+  code { background: #eee; padding: 1px 4px; border-radius: 2px; font-family: ui-monospace, Menlo, monospace; }
+
+  #selftest { margin: 12px 0; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+  #selftest table { border-collapse: collapse; }
+  #selftest td, #selftest th { border: 1px solid #ddd; padding: 3px 8px; text-align: right; }
+  #selftest th { background: #f5f5f5; font-size: 11px; }
+  #selftest td.pass { background: #e8f6ef; color: #117a65; font-weight: 600; }
+  #selftest td.fail { background: #fdecea; color: #c0392b; font-weight: 600; }
+</style>
+</head>
+<body>
+
+<h1>toy CPU vs memory bandwidth</h1>
+<p class="sub">
+  One register, two instructions (<span class="mono">L</span> = load a byte from RAM,
+  <span class="mono">A</span> = add a constant), one bus to memory.
+  The CPU is useless on purpose &mdash; the only question is <b>which side runs out of room first</b>.
+</p>
+
+<div class="controls">
+  <button id="play">&#9654; play</button>
+  <button id="step">step 1 ns</button>
+  <button id="reset">reset</button>
+  <label style="font-size:11px;color:#555">speed</label>
+  <input type="range" id="speed" min="1" max="100" value="28">
+  <span class="clock" id="clockLabel"></span>
+</div>
+
+<div class="knobs">
+  <div class="knob"><label>clock</label><span class="seg" id="k-clock"></span></div>
+  <div class="knob"><label>program</label>
+    <input id="prog" value="LA" maxlength="12" spellcheck="false">
+    <span class="seg" id="k-prog"></span>
+  </div>
+  <div class="knob"><label>bus width</label><span class="seg" id="k-bus"></span></div>
+  <div class="knob"><label>load width</label><span class="seg" id="k-lw"></span></div>
+  <div class="knob"><label>cores</label><span class="seg" id="k-cores"></span></div>
+</div>
+
+<div class="panel">
+  <h2>the machine</h2>
+  <div class="machine">
+    <div class="box cores" id="coresBox">
+      <div class="cap">CPU</div>
+      <div id="coreList"></div>
+    </div>
+    <div class="box queue">
+      <div class="cap">load queue</div>
+      <div class="qslots" id="qslots"></div>
+      <div class="qnote" id="qnote"></div>
+    </div>
+    <div class="box bus">
+      <div class="cap">memory bus</div>
+      <div class="lanes" id="lanes"></div>
+      <div class="busnum" id="busnum"></div>
+    </div>
+    <div class="box ram">
+      <div class="cap">RAM</div>
+      <div class="big" id="ramRate"></div>
+      <div style="font-size:11px;color:#888;margin-top:3px">infinite, always ready</div>
+    </div>
+  </div>
+</div>
+
+<div class="panel">
+  <h2>who is saturated</h2>
+  <div class="stats" id="stats"></div>
+  <div class="verdict" id="verdict"></div>
+</div>
+
+<div class="row2">
+  <div class="panel grow">
+    <h2>cycle timeline &mdash; each cell is 0.25 ns</h2>
+    <canvas id="tl" height="150"></canvas>
+    <div class="legend">
+      <span><span class="swatch" style="background:#4a90e2"></span> LOAD</span>
+      <span><span class="swatch" style="background:#50b87a"></span> ADD</span>
+      <span><span class="swatch" style="background:#d65d5d"></span> stalled (queue full)</span>
+      <span><span class="swatch" style="background:#1f4e79"></span> bus moving bytes</span>
+      <span><span class="swatch" style="background:repeating-linear-gradient(45deg,#f6c9c4 0 3px,#fdecea 3px 6px)"></span> bus idle &mdash; wasted bandwidth</span>
+    </div>
+  </div>
+  <div class="panel" style="width:330px;flex:none">
+    <h2>roofline</h2>
+    <canvas id="rl" height="250"></canvas>
+    <div class="legend"><span>x = bandwidth the CPU asks for &nbsp;&middot;&nbsp; y = bandwidth it gets</span></div>
+  </div>
+</div>
+
+<div id="selftest"></div>
+
+<footer>
+  <h3>what this model does and does not include</h3>
+  <ul>
+    <li><b>Instruction fetch is free.</b> Instructions come from a magic store, not RAM. If they shared
+      the bus, <code>L;A</code> would pull 2 instruction bytes + 1 data byte every 2 ns = 1.5 GB/s and the
+      machine would already be memory-bound, which would hide the effect we are after.</li>
+    <li><b>Memory latency is zero.</b> A load starts moving the moment the bus has room for it. This
+      toy is about the <i>width of the pipe</i>, not the length of it.</li>
+    <li><b>Loads are non-blocking.</b> A core posts its load to the queue and keeps issuing; it stalls
+      only when the queue is full. Real single-register machines would block on the dependency, but
+      that turns this into a demo about dependency stalls instead of about rates.</li>
+    <li><b>1 GB = 10<sup>9</sup> bytes</b>, so a 1 GB/s bus is exactly 1 byte per nanosecond and every
+      number on this page stays a whole number.</li>
+  </ul>
+  <h3>things to try</h3>
+  <ul>
+    <li>Default (<code>LA</code> @ 1 GHz, 1 B/ns bus): the CPU is the bottleneck and the bus is idle
+      <i>every other nanosecond</i>. Those pink hatched cells are the whole point.</li>
+    <li>Now go to 2 GHz. The idle cells vanish &mdash; you are exactly at the knee.</li>
+    <li>Now go to 4 GHz. Throughput does not move. You bought nothing. Same story if you leave the
+      clock alone and go to 4 cores instead.</li>
+    <li>Append <code>?selftest=1</code> to the URL to check the simulator against the arithmetic.</li>
+  </ul>
+  <p style="color:#888">Not modelled yet: DRAM latency and loads-in-flight (Little's Law), and 64-byte
+  cache lines. Those are the next two layers.</p>
+</footer>
+
+<script>
+(function () {
+'use strict';
+
+// ---------------------------------------------------------------- simulator
+// Base tick is 0.25 ns. Every knob value is chosen so the sim stays on that
+// grid, which keeps the drawn timeline a clean discrete thing rather than a
+// smear of fractional credits.
+var TICKS_PER_NS = 4;
+var QB_PER_BYTE  = 4;   // bus is metered in quarter-bytes so 1 B/ns == 1 QB/tick
+var QUEUE_DEPTH  = 8;
+var ADD_CONST    = 7;
+
+function Sim(cfg) {
+  this.cfg = cfg;
+  this.ticksPerInstr = TICKS_PER_NS / cfg.clockGHz;   // 8 / 4 / 2 / 1
+  this.qbPerTick     = cfg.busBytesPerNs;             // 1 B/ns -> 1 QB/tick
+  this.qbPerLoad     = cfg.loadWidth * QB_PER_BYTE;
+  this.prog          = cfg.program.split('');
+  this.t = 0;
+  this.queue = [];
+  this.bytesMoved = 0;
+  this.busFrac = 0;
+  this.cores = [];
+  for (var i = 0; i < cfg.cores; i++) {
+    this.cores.push({ id: i, pc: 0, ticksLeft: 0, instr: null, slot: null, reg: 0,
+                      busyTicks: 0, stallTicks: 0 });
+  }
+}
+
+Sim.prototype.step = function () {
+  // 1. The bus drains first, so a slot freed this tick is usable this tick.
+  var credit = this.qbPerTick;
+  while (credit > 0 && this.queue.length) {
+    var r = this.queue[0];
+    var take = Math.min(credit, r.qbLeft);
+    r.qbLeft -= take;
+    credit   -= take;
+    if (r.qbLeft === 0) { this.queue.shift(); this.bytesMoved += this.cfg.loadWidth; }
+  }
+  var moved = this.qbPerTick - credit;
+  this.busFrac = moved / this.qbPerTick;
+
+  // 2. Then each core advances or issues.
+  for (var i = 0; i < this.cores.length; i++) {
+    var c = this.cores[i];
+    if (c.ticksLeft > 0) { c.ticksLeft--; c.busyTicks++; c.slot = c.instr; continue; }
+    var op = this.prog[c.pc % this.prog.length];
+    if (op === 'L') {
+      if (this.queue.length < QUEUE_DEPTH) {
+        this.queue.push({ core: c.id, qbLeft: this.qbPerLoad });
+        c.instr = 'L'; c.slot = 'L'; c.pc++;
+        c.ticksLeft = this.ticksPerInstr - 1; c.busyTicks++;
+      } else {
+        c.instr = null; c.slot = 'S'; c.stallTicks++;   // queue full: back-pressure
+      }
+    } else {
+      c.reg = (c.reg + ADD_CONST) & 0xff;
+      c.instr = 'A'; c.slot = 'A'; c.pc++;
+      c.ticksLeft = this.ticksPerInstr - 1; c.busyTicks++;
+    }
+  }
+  this.t++;
+};
+
+// Bandwidth the CPU *asks* for, in bytes per ns, straight from the config.
+function demandBytesPerNs(cfg) {
+  var p = cfg.program.split('');
+  var loads = 0;
+  for (var i = 0; i < p.length; i++) if (p[i] === 'L') loads++;
+  return cfg.cores * cfg.clockGHz * (loads / p.length) * cfg.loadWidth;
+}
+
+// Run headless and measure only the second half, skipping the queue-fill warmup.
+function measure(cfg, ticks) {
+  var s = new Sim(cfg), half = Math.floor(ticks / 2);
+  var i, c;
+  for (i = 0; i < half; i++) s.step();
+  var b0 = s.bytesMoved, busy0 = [], stall0 = [];
+  for (i = 0; i < s.cores.length; i++) { busy0.push(s.cores[i].busyTicks); stall0.push(s.cores[i].stallTicks); }
+  for (i = 0; i < ticks - half; i++) s.step();
+  var n = ticks - half, busy = 0;
+  for (i = 0; i < s.cores.length; i++) busy += s.cores[i].busyTicks - busy0[i];
+  var bytes = s.bytesMoved - b0;
+  var bytesPerNs = bytes / (n / TICKS_PER_NS);
+  return {
+    cpuUtil: busy / (n * s.cores.length),
+    busUtil: bytesPerNs / cfg.busBytesPerNs,
+    mbPerSec: bytesPerNs * 1000
+  };
+}
+
+// ---------------------------------------------------------------- config/UI
+var cfg = { clockGHz: 1, program: 'LA', busBytesPerNs: 1, loadWidth: 1, cores: 1 };
+var sim, playing = false, history = [], HIST = 400;
+
+function rebuild() {
+  sim = new Sim(cfg);
+  history = [];
+  buildCoreList();
+  buildLanes();
+  render();
+}
+
+function segment(hostId, values, fmt, key, after) {
+  var host = document.getElementById(hostId);
+  host.innerHTML = '';
+  values.forEach(function (v) {
+    var b = document.createElement('button');
+    b.textContent = fmt(v);
+    b.onclick = function () { cfg[key] = v; if (after) after(v); syncSegs(); rebuild(); };
+    b.dataset.val = String(v);
+    b.dataset.key = key;
+    host.appendChild(b);
+  });
+}
+
+function syncSegs() {
+  var btns = document.querySelectorAll('.seg button[data-key]');
+  for (var i = 0; i < btns.length; i++) {
+    var b = btns[i];
+    b.classList.toggle('on', String(cfg[b.dataset.key]) === b.dataset.val);
+  }
+  var pb = document.querySelectorAll('#k-prog button');
+  for (var j = 0; j < pb.length; j++) pb[j].classList.toggle('on', pb[j].textContent === cfg.program);
+}
+
+segment('k-clock', [0.5, 1, 2, 4], function (v) { return v + ' GHz'; }, 'clockGHz');
+segment('k-bus',   [1, 2, 4, 8],   function (v) { return v + ' B/ns'; }, 'busBytesPerNs');
+segment('k-lw',    [1, 2, 4, 8],   function (v) { return v + ' B'; },    'loadWidth');
+segment('k-cores', [1, 2, 4],      function (v) { return String(v); },   'cores');
+
+(function progPresets() {
+  var host = document.getElementById('k-prog');
+  ['LA', 'L', 'LAAA'].forEach(function (p) {
+    var b = document.createElement('button');
+    b.textContent = p;
+    b.onclick = function () { cfg.program = p; document.getElementById('prog').value = p; syncSegs(); rebuild(); };
+    host.appendChild(b);
+  });
+})();
+
+document.getElementById('prog').addEventListener('input', function (e) {
+  var v = e.target.value.toUpperCase().replace(/[^LA]/g, '');
+  e.target.value = v;
+  if (!v.length) return;               // wait for something valid
+  cfg.program = v; syncSegs(); rebuild();
+});
+
+// ---------------------------------------------------------------- rendering
+function buildCoreList() {
+  var host = document.getElementById('coreList');
+  host.innerHTML = '';
+  for (var i = 0; i < cfg.cores; i++) {
+    var d = document.createElement('div');
+    d.className = 'core';
+    d.innerHTML = '<span style="color:#999">c' + i + '</span>' +
+                  '<span class="op"></span>' +
+                  '<span class="reg"></span>';
+    host.appendChild(d);
+  }
+}
+
+function buildLanes() {
+  var host = document.getElementById('lanes');
+  host.innerHTML = '';
+  for (var i = 0; i < cfg.busBytesPerNs; i++) {
+    var d = document.createElement('div');
+    d.className = 'lane';
+    host.appendChild(d);
+  }
+}
+
+function windowStats() {
+  var n = history.length;
+  if (!n) return { cpu: 0, bus: 0, mb: 0 };
+  var busy = 0, busSum = 0;
+  for (var i = 0; i < n; i++) {
+    var h = history[i];
+    for (var c = 0; c < h.slots.length; c++) if (h.slots[c] !== 'S') busy++;
+    busSum += h.busFrac;
+  }
+  var bytesPerNs = (busSum / n) * cfg.busBytesPerNs;
+  return { cpu: busy / (n * cfg.cores), bus: busSum / n, mb: bytesPerNs * 1000 };
+}
+
+function statRow(name, color, frac, text, tag) {
+  var nameEl = document.createElement('div');
+  nameEl.className = 'name'; nameEl.textContent = name; nameEl.style.color = color;
+  var bar = document.createElement('div'); bar.className = 'bar';
+  var fill = document.createElement('div');
+  fill.style.width = (Math.min(1, frac) * 100).toFixed(1) + '%';
+  fill.style.background = color;
+  bar.appendChild(fill);
+  var num = document.createElement('div'); num.className = 'num'; num.textContent = text;
+  var t = document.createElement('div');
+  t.className = 'tag ' + (tag ? 'bottleneck' : 'slack');
+  t.textContent = tag ? 'BOTTLENECK' : '';
+  var stats = document.getElementById('stats');
+  stats.appendChild(nameEl); stats.appendChild(bar); stats.appendChild(num); stats.appendChild(t);
+}
+
+function render() {
+  var w = windowStats();
+  var demand = demandBytesPerNs(cfg);
+  var ceiling = cfg.busBytesPerNs;
+
+  document.getElementById('clockLabel').textContent =
+    't = ' + (sim.t / TICKS_PER_NS).toFixed(2) + ' ns';
+
+  // cores
+  var coreEls = document.querySelectorAll('#coreList .core');
+  for (var i = 0; i < coreEls.length; i++) {
+    var c = sim.cores[i], el = coreEls[i];
+    var slot = c.slot || 'A';
+    var op = el.querySelector('.op');
+    op.className = 'op ' + slot;
+    op.textContent = slot === 'L' ? 'LOAD' : slot === 'A' ? 'ADD' : 'STALL';
+    el.querySelector('.reg').textContent = 'reg=0x' + ('0' + c.reg.toString(16)).slice(-2);
+    el.classList.toggle('stalled', slot === 'S');
+  }
+
+  // queue
+  var q = document.getElementById('qslots');
+  if (q.children.length !== QUEUE_DEPTH) {
+    q.innerHTML = '';
+    for (var s = 0; s < QUEUE_DEPTH; s++) { var d = document.createElement('div'); d.className = 'qslot'; q.appendChild(d); }
+  }
+  for (var s2 = 0; s2 < QUEUE_DEPTH; s2++) {
+    var cls = 'qslot';
+    if (s2 < sim.queue.length) cls += s2 === 0 ? ' head' : ' full';
+    q.children[s2].className = cls;
+  }
+  document.getElementById('qnote').textContent =
+    sim.queue.length + '/' + QUEUE_DEPTH + (sim.queue.length === QUEUE_DEPTH ? ' — FULL, cores stalling' : ' pending');
+
+  // bus lanes
+  var lanes = document.querySelectorAll('#lanes .lane');
+  var lit = Math.round(sim.busFrac * lanes.length);
+  for (var l = 0; l < lanes.length; l++) lanes[l].classList.toggle('lit', l < lit);
+  document.getElementById('busnum').textContent =
+    cfg.busBytesPerNs + ' B/ns ceiling  ·  ' + (ceiling * 1000).toLocaleString() + ' MB/s';
+  document.getElementById('ramRate').textContent = (ceiling * 1000).toLocaleString() + ' MB/s';
+
+  // stats
+  var stats = document.getElementById('stats');
+  stats.innerHTML = '';
+  var cpuBound = demand < ceiling - 1e-9;
+  var memBound = demand > ceiling + 1e-9;
+  statRow('CPU busy', '#4a90e2', w.cpu, (w.cpu * 100).toFixed(0) + '%', cpuBound);
+  statRow('bus busy', '#1f4e79', w.bus, (w.bus * 100).toFixed(0) + '%', memBound);
+  statRow('achieved', '#2c3e50', ceiling ? w.mb / (ceiling * 1000) : 0,
+          Math.round(w.mb).toLocaleString() + ' MB/s', false);
+
+  // verdict
+  var v = document.getElementById('verdict');
+  var dTxt = '<b>' + (demand * 1000).toLocaleString() + ' MB/s</b>';
+  var cTxt = '<b>' + (ceiling * 1000).toLocaleString() + ' MB/s</b>';
+  if (memBound) {
+    v.className = 'verdict mem';
+    v.innerHTML = 'The CPU asks for ' + dTxt + ' but the bus tops out at ' + cTxt +
+      '. <b>Memory is the bottleneck.</b> The cores idle while the queue drains — ' +
+      'more clock or more cores now buys you nothing.';
+  } else if (cpuBound) {
+    v.className = 'verdict cpu';
+    v.innerHTML = 'The CPU asks for only ' + dTxt + ' out of ' + cTxt +
+      '. <b>The CPU is the bottleneck.</b> Every pink cell on the timeline is a nanosecond of ' +
+      'bandwidth you paid for and did not use.';
+  } else {
+    v.className = 'verdict knee';
+    v.innerHTML = 'Demand ' + dTxt + ' exactly equals supply ' + cTxt +
+      '. <b>This is the knee.</b> Both sides are pegged; nothing is wasted and nothing is left to gain.';
+  }
+
+  drawTimeline();
+  drawRoofline(demand, ceiling);
+}
+
+// timeline ----------------------------------------------------------------
+var tl = document.getElementById('tl'), tlx = tl.getContext('2d');
+var rl = document.getElementById('rl'), rlx = rl.getContext('2d');
+
+function fitCanvas(cv, ctx) {
+  var dpr = window.devicePixelRatio || 1;
+  var w = cv.clientWidth, h = cv.clientHeight;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { w: w, h: h };
+}
+
+function hatch(ctx, x, y, w, h) {
+  ctx.save();
+  ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+  ctx.fillStyle = '#fdecea'; ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = '#f0a9a0'; ctx.lineWidth = 1.5;
+  for (var i = -h; i < w + h; i += 5) {
+    ctx.beginPath(); ctx.moveTo(x + i, y + h); ctx.lineTo(x + i + h, y); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawTimeline() {
+  var CW = 7, RH = 22, GAP = 3, LEFT = 34, TOP = 22;
+  var rows = cfg.cores + 1;
+  tl.style.height = (TOP + rows * (RH + GAP) + 18) + 'px';
+  var dim = fitCanvas(tl, tlx);
+  tlx.clearRect(0, 0, dim.w, dim.h);
+
+  var cells = Math.max(1, Math.floor((dim.w - LEFT - 6) / CW));
+  while (history.length > cells) history.shift();
+  var start = dim.w - 6 - history.length * CW;
+
+  tlx.font = '10px ui-monospace, Menlo, monospace';
+  tlx.textBaseline = 'middle';
+
+  var bodyTop = TOP, bodyBot = TOP + rows * (RH + GAP) - GAP;
+
+  // nanosecond ruler: a tick every 4 cells, a number every 4 ns
+  tlx.textAlign = 'center';
+  for (var g = 0; g < history.length; g++) {
+    var at = history[g].t;
+    if (at % TICKS_PER_NS !== 0) continue;
+    var gx = start + g * CW - 0.5;
+    tlx.strokeStyle = '#e6e6e6'; tlx.lineWidth = 1;
+    tlx.beginPath(); tlx.moveTo(gx, bodyTop); tlx.lineTo(gx, bodyBot); tlx.stroke();
+    var ns = at / TICKS_PER_NS;
+    if (ns % 4 === 0) {
+      tlx.strokeStyle = '#c8c8c8';
+      tlx.beginPath(); tlx.moveTo(gx, bodyTop - 5); tlx.lineTo(gx, bodyTop); tlx.stroke();
+      tlx.fillStyle = '#999';
+      tlx.fillText(ns + ' ns', gx, bodyTop - 12);
+    }
+  }
+
+  var colors = { L: '#4a90e2', A: '#50b87a', S: '#d65d5d' };
+
+  for (var r = 0; r < cfg.cores; r++) {
+    var y = TOP + r * (RH + GAP);
+    tlx.fillStyle = '#888'; tlx.textAlign = 'right';
+    tlx.fillText('c' + r, LEFT - 6, y + RH / 2);
+    tlx.fillStyle = '#f4f4f4'; tlx.fillRect(LEFT, y, dim.w - LEFT - 6, RH);
+    for (var i = 0; i < history.length; i++) {
+      var slot = history[i].slots[r];
+      if (!slot) continue;
+      tlx.fillStyle = colors[slot] || '#ddd';
+      tlx.fillRect(start + i * CW, y, CW - 1, RH);
+    }
+  }
+
+  // bus row
+  var by = TOP + cfg.cores * (RH + GAP);
+  tlx.fillStyle = '#888'; tlx.textAlign = 'right';
+  tlx.fillText('bus', LEFT - 6, by + RH / 2);
+  tlx.fillStyle = '#f4f4f4'; tlx.fillRect(LEFT, by, dim.w - LEFT - 6, RH);
+  for (var j = 0; j < history.length; j++) {
+    var f = history[j].busFrac;
+    var x = start + j * CW;
+    if (f <= 0.001) {
+      hatch(tlx, x, by, CW - 1, RH);
+    } else {
+      tlx.fillStyle = '#e9eef3'; tlx.fillRect(x, by, CW - 1, RH);
+      var hh = Math.max(2, RH * f);
+      tlx.fillStyle = '#1f4e79';
+      tlx.fillRect(x, by + RH - hh, CW - 1, hh);
+    }
+  }
+
+  // re-assert the ns gridlines on top so the beat stays visible over the cells
+  tlx.strokeStyle = 'rgba(255,255,255,0.55)'; tlx.lineWidth = 1;
+  for (var q = 0; q < history.length; q++) {
+    if (history[q].t % TICKS_PER_NS !== 0) continue;
+    var qx = start + q * CW - 0.5;
+    tlx.beginPath(); tlx.moveTo(qx, bodyTop); tlx.lineTo(qx, bodyBot); tlx.stroke();
+  }
+
+  // idle-bandwidth tally
+  var idle = 0;
+  for (var k = 0; k < history.length; k++) idle += 1 - history[k].busFrac;
+  tlx.fillStyle = '#c0392b'; tlx.textAlign = 'left';
+  tlx.fillText(history.length
+      ? 'bandwidth wasted in this window: ' + (100 * idle / history.length).toFixed(0) + '%'
+      : '', LEFT, by + RH + 11);
+}
+
+// roofline ----------------------------------------------------------------
+function drawRoofline(demand, ceiling) {
+  var dim = fitCanvas(rl, rlx);
+  rlx.clearRect(0, 0, dim.w, dim.h);
+  var L = 42, R = 12, T = 14, B = 30;
+  var pw = dim.w - L - R, ph = dim.h - T - B;
+  var xmax = Math.max(ceiling * 1.6, demand * 1.25, 2);
+  var ymax = Math.max(ceiling * 1.35, 1);
+  var X = function (v) { return L + (v / xmax) * pw; };
+  var Y = function (v) { return T + ph - (v / ymax) * ph; };
+
+  rlx.font = '10px ui-monospace, Menlo, monospace';
+  rlx.textBaseline = 'middle';
+
+  // axes
+  rlx.strokeStyle = '#ddd'; rlx.lineWidth = 1;
+  rlx.beginPath(); rlx.moveTo(L, T); rlx.lineTo(L, T + ph); rlx.lineTo(L + pw, T + ph); rlx.stroke();
+
+  // ceiling line
+  rlx.setLineDash([4, 3]); rlx.strokeStyle = '#c0392b';
+  rlx.beginPath(); rlx.moveTo(L, Y(ceiling)); rlx.lineTo(L + pw, Y(ceiling)); rlx.stroke();
+  rlx.setLineDash([]);
+  rlx.fillStyle = '#c0392b'; rlx.textAlign = 'left';
+  rlx.fillText('bus ceiling ' + (ceiling * 1000).toLocaleString() + ' MB/s', L + 4, Y(ceiling) - 8);
+
+  // roofline y = min(x, ceiling)
+  rlx.strokeStyle = '#1f4e79'; rlx.lineWidth = 2;
+  rlx.beginPath();
+  rlx.moveTo(X(0), Y(0));
+  rlx.lineTo(X(Math.min(ceiling, xmax)), Y(Math.min(ceiling, xmax)));
+  rlx.lineTo(X(xmax), Y(ceiling));
+  rlx.stroke();
+
+  // shade the "you gain nothing here" region
+  if (ceiling < xmax) {
+    rlx.fillStyle = 'rgba(192,57,43,0.07)';
+    rlx.fillRect(X(ceiling), T, X(xmax) - X(ceiling), ph);
+    rlx.fillStyle = '#c0392b'; rlx.textAlign = 'center';
+    rlx.fillText('nothing to gain', (X(ceiling) + X(xmax)) / 2, T + 10);
+  }
+
+  // current config
+  var achieved = Math.min(demand, ceiling);
+  rlx.fillStyle = '#e2a04a'; rlx.strokeStyle = '#8a5a10'; rlx.lineWidth = 1.5;
+  rlx.beginPath(); rlx.arc(X(demand), Y(achieved), 6, 0, Math.PI * 2); rlx.fill(); rlx.stroke();
+
+  rlx.strokeStyle = '#bbb'; rlx.setLineDash([2, 3]); rlx.lineWidth = 1;
+  rlx.beginPath(); rlx.moveTo(X(demand), Y(achieved)); rlx.lineTo(X(demand), T + ph); rlx.stroke();
+  rlx.setLineDash([]);
+
+  // axis labels
+  rlx.fillStyle = '#777'; rlx.textAlign = 'center';
+  rlx.fillText('demand (B/ns)', L + pw / 2, T + ph + 20);
+  rlx.fillText(demand.toFixed(2), X(demand), T + ph + 9);
+  rlx.save();
+  rlx.translate(11, T + ph / 2); rlx.rotate(-Math.PI / 2);
+  rlx.textAlign = 'center'; rlx.fillText('achieved (B/ns)', 0, 0);
+  rlx.restore();
+}
+
+// ---------------------------------------------------------------- run loop
+function advance(n) {
+  for (var i = 0; i < n; i++) {
+    sim.step();
+    var slots = [];
+    for (var c = 0; c < sim.cores.length; c++) slots.push(sim.cores[c].slot);
+    history.push({ t: sim.t - 1, slots: slots, busFrac: sim.busFrac });
+    if (history.length > HIST) history.shift();
+  }
+}
+
+var acc = 0, last = 0;
+function frame(ts) {
+  if (playing) {
+    var dt = last ? Math.min(100, ts - last) : 16;
+    var speed = +document.getElementById('speed').value;   // ticks per second
+    acc += dt / 1000 * speed;
+    var n = Math.floor(acc);
+    if (n > 0) { acc -= n; advance(Math.min(n, 2000)); }
+    render();
+  }
+  last = ts;
+  requestAnimationFrame(frame);
+}
+
+document.getElementById('play').onclick = function () {
+  playing = !playing;
+  this.innerHTML = playing ? '&#10073;&#10073; pause' : '&#9654; play';
+};
+document.getElementById('step').onclick = function () { advance(TICKS_PER_NS); render(); };
+document.getElementById('reset').onclick = function () { rebuild(); };
+document.addEventListener('keydown', function (e) {
+  if (e.target.tagName === 'INPUT') return;
+  if (e.key === ' ') { e.preventDefault(); document.getElementById('play').click(); }
+  if (e.key === 'ArrowRight') { advance(TICKS_PER_NS); render(); }
+});
+window.addEventListener('resize', function () { render(); });
+
+// ---------------------------------------------------------------- selftest
+function selftest() {
+  var cases = [
+    { name: '1GHz LA 1B/ns x1', cfg: { clockGHz: 1, program: 'LA',   busBytesPerNs: 1, loadWidth: 1, cores: 1 }, cpu: 100, bus: 50,  mb: 500  },
+    { name: '1GHz L  1B/ns x1', cfg: { clockGHz: 1, program: 'L',    busBytesPerNs: 1, loadWidth: 1, cores: 1 }, cpu: 100, bus: 100, mb: 1000 },
+    { name: '2GHz LA 1B/ns x1', cfg: { clockGHz: 2, program: 'LA',   busBytesPerNs: 1, loadWidth: 1, cores: 1 }, cpu: 100, bus: 100, mb: 1000 },
+    { name: '4GHz LA 1B/ns x1', cfg: { clockGHz: 4, program: 'LA',   busBytesPerNs: 1, loadWidth: 1, cores: 1 }, cpu: 50,  bus: 100, mb: 1000 },
+    { name: '1GHz LA 1B/ns x4', cfg: { clockGHz: 1, program: 'LA',   busBytesPerNs: 1, loadWidth: 1, cores: 4 }, cpu: 50,  bus: 100, mb: 1000 },
+    { name: '4GHz LA 8B/ns x1', cfg: { clockGHz: 4, program: 'LA',   busBytesPerNs: 8, loadWidth: 1, cores: 1 }, cpu: 100, bus: 25,  mb: 2000 }
+  ];
+  var rows = ['<tr><th>config</th><th>CPU%</th><th>want</th><th>bus%</th><th>want</th><th>MB/s</th><th>want</th></tr>'];
+  var allPass = true;
+  cases.forEach(function (t) {
+    var m = measure(t.cfg, 40000);
+    var got = [m.cpuUtil * 100, m.busUtil * 100, m.mbPerSec];
+    var want = [t.cpu, t.bus, t.mb];
+    var cells = '';
+    for (var i = 0; i < 3; i++) {
+      var ok = Math.abs(got[i] - want[i]) < Math.max(0.5, want[i] * 0.005);
+      if (!ok) allPass = false;
+      cells += '<td class="' + (ok ? 'pass' : 'fail') + '">' + got[i].toFixed(1) + '</td><td>' + want[i] + '</td>';
+    }
+    rows.push('<tr><td style="text-align:left">' + t.name + '</td>' + cells + '</tr>');
+    console.log('[selftest] ' + t.name +
+      ' cpu=' + got[0].toFixed(2) + '% (want ' + want[0] + ')' +
+      ' bus=' + got[1].toFixed(2) + '% (want ' + want[1] + ')' +
+      ' mb=' + got[2].toFixed(1) + ' (want ' + want[2] + ')');
+  });
+  console.log('[selftest] ' + (allPass ? 'ALL PASS' : 'FAILURES PRESENT'));
+  document.getElementById('selftest').innerHTML =
+    '<h2 style="font-size:12px;margin:0 0 6px">selftest: ' +
+    (allPass ? '<span style="color:#117a65">ALL PASS</span>' : '<span style="color:#c0392b">FAIL</span>') +
+    '</h2><table>' + rows.join('') + '</table>';
+}
+
+// ---------------------------------------------------------------- boot
+syncSegs();
+rebuild();
+requestAnimationFrame(frame);
+if (/[?&]selftest=1/.test(location.search)) selftest();
+
+})();
+</script>
+</body>
+</html>
