@@ -112,6 +112,8 @@
 
   .legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 6px 0 0; font-size: 11px; color: #555; }
   .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .note { font-size: 11px; line-height: 1.45; color: #777; margin: 8px 0 0; }
+  .note a { color: #1f4e79; }
   .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; border: 1px solid #bbb; }
 
   footer { margin-top: 20px; padding-top: 12px; border-top: 1px solid #eee; color: #666; font-size: 12px; }
@@ -202,9 +204,13 @@
     </div>
   </div>
   <div class="panel" style="width:330px;flex:none">
-    <h2>roofline</h2>
+    <h2>demand vs supply</h2>
     <canvas id="rl" height="250"></canvas>
     <div class="legend"><span>x = bandwidth the CPU asks for &nbsp;&middot;&nbsp; y = bandwidth it gets</span></div>
+    <p class="note">Not a <a href="https://en.wikipedia.org/wiki/Roofline_model">roofline</a>, despite
+    the shape. A real roofline plots attainable FLOP/s against <i>arithmetic intensity</i>, where the
+    <b>sloped</b> region is memory-bound and the <b>flat</b> region is compute-bound &mdash; the
+    opposite way round from this chart.</p>
   </div>
 </div>
 
@@ -680,9 +686,10 @@ function drawRoofline(demand, ceiling) {
   var L = 52, R = 16, T = 16, B = 38;
   var pw = dim.w - L - R, ph = dim.h - T - B;
 
-  // Log-log. This is the conventional roofline framing anyway, and it is the
-  // only way a 1 MB/s bus and a multi-GB/s demand share one chart: on linear
-  // axes a 1 MB/s ceiling sits indistinguishably on top of the x-axis.
+  // Log-log is the only way a 1 MB/s bus and a multi-GB/s demand share one
+  // chart: on linear axes a 1 MB/s ceiling sits indistinguishably on the
+  // x-axis. Note this is a demand-vs-supply plot, not a roofline — see the
+  // note under the canvas.
   // Both axes use the same transform, so the sloped section is a true 45 deg.
   var span = Math.log10(Math.max(demand, ceiling)) - Math.log10(Math.min(demand, ceiling));
   var pad  = Math.max(0.35, span * 0.18);
@@ -738,7 +745,7 @@ function drawRoofline(demand, ceiling) {
   rlx.fillStyle = '#c0392b'; rlx.textAlign = 'left';
   rlx.fillText('ceiling ' + fmtRate(ceiling), L + 4, Y(ceiling) - 9);
 
-  // roofline y = min(x, ceiling)
+  // achieved = min(demand, ceiling)
   rlx.strokeStyle = '#1f4e79'; rlx.lineWidth = 2;
   rlx.beginPath();
   rlx.moveTo(X(lo), Y(lo));
