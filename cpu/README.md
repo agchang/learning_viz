@@ -63,3 +63,7 @@ a machine model.
 
 Not modelled yet, in rough order of how much they would fix: DRAM latency with loads-in-flight
 (addresses 1, 4 and 6), and 64-byte cache lines (addresses 3).
+
+`../latency-bench` measures the effect this model cannot express: identical loads over identical
+bytes run 921× apart depending only on whether they can overlap, and it finds the machine's real
+outstanding-miss limit (~32) and load-to-use latency (~122 ns).
