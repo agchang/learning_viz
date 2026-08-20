@@ -1,7 +1,7 @@
 # toy CPU vs memory bandwidth
 
 One register, two instructions (`L` = load a byte from RAM, `A` = add a constant), a clock, and a
-bus whose rate you pick. Open `viz.html` directly — no build step. `?selftest=1` checks the
+bus whose rate you pick. Open `cpu1.html` directly — no build step. `?selftest=1` checks the
 simulator against the arithmetic.
 
 ## What it's for

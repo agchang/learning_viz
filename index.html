@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>system concept visualizations</title>
+<style>
+  body { font: 13px/1.5 -apple-system, system-ui, sans-serif; margin: 16px; color: #222; max-width: 760px; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .sub { color: #666; margin: 0 0 20px; font-size: 12px; }
+
+  ul.viz { list-style: none; padding: 0; margin: 0; }
+  ul.viz > li { margin: 0 0 12px; }
+
+  a.card {
+    display: block; text-decoration: none; color: inherit;
+    padding: 12px 14px; background: #fafafa;
+    border: 1px solid #e0e0e0; border-left: 4px solid #1f4e79; border-radius: 6px;
+  }
+  a.card:hover { background: #f2f6fa; border-color: #c8d6e2; border-left-color: #1f4e79; }
+  a.card h2 { font-size: 14px; margin: 0 0 4px; color: #1f4e79; }
+  a.card p { margin: 0; color: #555; font-size: 12px; }
+  a.card .path {
+    font-family: ui-monospace, Menlo, monospace; font-size: 11px;
+    color: #888; margin-top: 6px;
+  }
+
+  footer { margin-top: 24px; padding-top: 12px; border-top: 1px solid #eee; color: #777; font-size: 11px; }
+  footer a { color: #1f4e79; }
+</style>
+</head>
+<body>
+
+<h1>system concept visualizations</h1>
+<p class="sub">small, self-contained models of how systems actually behave. no build step — each one is a single page.</p>
+
+<ul class="viz">
+  <li>
+    <a class="card" href="cpu/cpu1.html">
+      <h2>toy CPU vs memory bandwidth</h2>
+      <p>
+        one register, two instructions (<b>L</b>oad a byte from RAM, <b>A</b>dd a constant), wired to
+        memory by a bus whose rate you pick, from 1 MB/s to 8 GB/s. shows when the CPU is the
+        bottleneck, when memory is, and why once you hit the knee neither more GHz nor more cores
+        buys you anything.
+      </p>
+      <div class="path">cpu/cpu1.html</div>
+    </a>
+  </li>
+  <li>
+    <a class="card" href="alloc/mimalloc/viz.html">
+      <h2>mimalloc heap visualizer</h2>
+      <p>
+        a real mimalloc heap dumped from a running C program and drawn page by page — to understand
+        how modern allocators are structured and what they address over &ldquo;older&rdquo; designs.
+      </p>
+      <div class="path">alloc/mimalloc/viz.html</div>
+    </a>
+  </li>
+</ul>
+
+<footer>
+  source on <a href="https://github.com/agchang/sysviz">github.com/agchang/sysviz</a>
+</footer>
+
+</body>
+</html>
